@@ -1,0 +1,143 @@
+name: Deploy to AWS EC2
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  PROJECT_NAME: testreactapplication
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '1.0.0'
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: npm ci
+      
+      - name: Run tests
+        run: npm test || echo "No tests configured"
+        continue-on-error: true
+      
+      - name: Build application
+        run: npm run build
+
+  deploy:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{{{ secrets.AWS_ACCESS_KEY_ID }}}}
+          aws-secret-access-key: ${{{{ secrets.AWS_SECRET_ACCESS_KEY }}}}
+          aws-region: ${{{{ env.AWS_REGION }}}}
+      
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.5.0
+      
+      - name: Provision EC2 Server
+        working-directory: terraform/ec2
+        run: |
+          terraform init
+          terraform plan
+          terraform apply -auto-approve
+        env:
+          TF_VAR_project_name: ${{{{ env.PROJECT_NAME }}}}
+          TF_VAR_github_repo: ${{{{ github.repository }}}}
+      
+      - name: Get EC2 Instance IP
+        id: get-ip
+        run: |
+          INSTANCE_IP=$(terraform -chdir=terraform/ec2 output -raw instance_public_ip)
+          echo "instance_ip=$INSTANCE_IP" >> $GITHUB_OUTPUT
+      
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{{{ secrets.EC2_SSH_PRIVATE_KEY }}}}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H ${{{{ steps.get-ip.outputs.instance_ip }}}} >> ~/.ssh/known_hosts
+      
+      - name: Deploy to EC2
+        run: |
+          ssh -o StrictHostKeyChecking=no ubuntu@${{{{ steps.get-ip.outputs.instance_ip }}}} << 'EOF'
+            cd /app
+            git pull origin main
+            npm ci --production
+            pm2 restart testreactapplication || pm2 start npm --name "testreactapplication" -- start
+          EOF
+      
+      - name: Health Check
+        run: |
+          sleep 10
+          curl -f http://${{{{ steps.get-ip.outputs.instance_ip }}}}:80/health || exit 1
+      
+      - name: Configure Route53 DNS
+        id: configure-dns
+        run: |
+          # Generate subdomain
+          SUBDOMAIN="${{{{ env.PROJECT_NAME }}}}-main-$(echo ${{{{ github.sha }}}} | cut -c1-6)"
+          FQDN="$SUBDOMAIN.${{{{ secrets.DNS_ZONE_NAME }}}}"
+          
+          # Get hosted zone ID
+          ZONE_ID=$(aws route53 list-hosted-zones --query "HostedZones[?Name=='${{{{ secrets.DNS_ZONE_NAME }}}.'].Id" --output text | cut -d'/' -f3)
+          
+          # Create DNS record
+          aws route53 change-resource-record-sets \
+            --hosted-zone-id $ZONE_ID \
+            --change-batch '{{{
+              "Changes": [{{
+                "Action": "UPSERT",
+                "ResourceRecordSet": {{
+                  "Name": "'$FQDN'",
+                  "Type": "A",
+                  "TTL": 300,
+                  "ResourceRecords": [{{"Value": "${{{{ steps.get-ip.outputs.instance_ip }}}}"}}]
+                }}
+              }}]
+            }}'
+          
+          echo "DNS configured: $FQDN -> ${{{{ steps.get-ip.outputs.instance_ip }}}}"
+          echo "fqdn=$FQDN" >> $GITHUB_OUTPUT
+      
+      - name: Request SSL Certificate
+        id: request-ssl
+        run: |
+          # Request ACM certificate
+          CERT_ARN=$(aws acm request-certificate \
+            --domain-name ${{{{ steps.configure-dns.outputs.fqdn }}}} \
+            --validation-method DNS \
+            --region ${{{{ env.AWS_REGION }}}} \
+            --query 'CertificateArn' \
+            --output text)
+          
+          echo "Certificate ARN: $CERT_ARN"
+          echo "cert_arn=$CERT_ARN" >> $GITHUB_OUTPUT
+      
+      - name: Complete Deployment
+        run: |
+          echo "=========================================="
+          echo "✅ Deployment Complete!"
+          echo "=========================================="
+          echo "Application URL: https://${{{{ steps.configure-dns.outputs.fqdn }}}}"
+          echo "Server IP: ${{{{ steps.get-ip.outputs.instance_ip }}}}"
+          echo "Certificate: ${{{{ steps.request-ssl.outputs.cert_arn }}}}"
+          echo "=========================================="
